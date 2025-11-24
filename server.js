@@ -1,12 +1,68 @@
 const express = require('express');
-const { db, Project, Task } = require('./database/setup');
+const session = require('express-session');
+const bcrypt = require('bcrypt');
+const { db, User,  Project, Task } = require('./database/setup');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
 
 // Middleware
 app.use(express.json());
+// Session middleware
+app.use(session({
+    secret: process.env.SESSION_SECRET || 'supersecretkey', // use a strong secret in production
+    resave: false,
+    saveUninitialized: false,
+    cookie: { secure: false } // set to true if using HTTPS
+}));
 
+// AUTHENTICATION MIDDLEWARE
+function requireAuth(req, res, next) {
+    if (!req.session.userId) {
+        return res.status(401).json({ error: 'You must be logged in to access this resource' });
+    }
+
+    // Attach user info to the request object
+    req.user = {
+        id: req.session.userId,
+        username: req.session.username
+    };
+
+    next();
+}
+
+// USER REGISTRATION
+app.post('/api/register', async (req, res) => {
+    try {
+        const { username, email, password } = req.body;
+
+        // Validate request body
+        if (!username || !email || !password) {
+            return res.status(400).json({ error: 'Username, email, and password are required' });
+        }
+
+        // Check if email already exists
+        const existingUser = await User.findOne({ where: { email } });
+        if (existingUser) {
+            return res.status(400).json({ error: 'Email already in use' });
+        }
+
+        // Hash the password
+        const hashedPassword = await bcrypt.hash(password, 10); // 10 salt rounds
+
+        // Create new user
+        const newUser = await User.create({
+            username,
+            email,
+            password: hashedPassword
+        });
+
+        res.status(201).json({ message: 'User registered successfully', userId: newUser.id });
+    } catch (error) {
+        console.error('Error registering user:', error);
+        res.status(500).json({ error: 'Failed to register user' });
+    }
+});
 // Test database connection
 async function testConnection() {
     try {
@@ -18,13 +74,48 @@ async function testConnection() {
 }
 
 testConnection();
+// USER LOGIN
+app.post('/api/login', async (req, res) => {
+    try {
+        const { email, password } = req.body;
 
+        // Validate request
+        if (!email || !password) {
+            return res.status(400).json({ error: 'Email and password are required' });
+        }
+
+        // Find user by email
+        const user = await User.findOne({ where: { email } });
+        if (!user) {
+            return res.status(401).json({ error: 'Invalid email or password' });
+        }
+
+        // Compare password
+        const passwordMatch = await bcrypt.compare(password, user.password);
+        if (!passwordMatch) {
+            return res.status(401).json({ error: 'Invalid email or password' });
+        }
+
+        // Create user session
+        req.session.userId = user.id;
+        req.session.username = user.username;
+
+        res.json({ message: 'Login successful', userId: user.id, username: user.username });
+    } catch (error) {
+        console.error('Error logging in:', error);
+        res.status(500).json({ error: 'Failed to log in' });
+    }
+});
 // PROJECT ROUTES
 
-// GET /api/projects - Get all projects
-app.get('/api/projects', async (req, res) => {
+// GET /api/projects - Get all projects (protected)
+app.get('/api/projects', requireAuth, async (req, res) => {
     try {
-        const projects = await Project.findAll();
+        // Only fetch projects belonging to the logged-in user
+        const projects = await Project.findAll({
+            where: { userId: req.user.id }
+        });
+
         res.json(projects);
     } catch (error) {
         console.error('Error fetching projects:', error);
@@ -195,6 +286,21 @@ app.delete('/api/tasks/:id', async (req, res) => {
         console.error('Error deleting task:', error);
         res.status(500).json({ error: 'Failed to delete task' });
     }
+});
+
+// USER LOGOUT
+app.post('/api/logout', requireAuth, (req, res) => {
+    req.session.destroy(err => {
+        if (err) {
+            console.error('Error destroying session:', err);
+            return res.status(500).json({ error: 'Failed to log out' });
+        }
+
+        // Optionally clear the cookie on client side
+        res.clearCookie('connect.sid');
+
+        res.json({ message: 'Logout successful' });
+    });
 });
 
 // Start server
